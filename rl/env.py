@@ -108,23 +108,23 @@ class TachikomaEnv:
         def pick(a, b):
             return (kind >= a) & (kind < b)
         speed = lambda: (.25 + .75 * u(k).abs()) * u(k).sign()
-        pose = pick(0, .14)                                     # その場で体を動かす
+        pose = pick(0, .17)                                     # その場で体を動かす
         c[pose, 3] = (self._u(k) * .03 - .005)[pose]
         c[pose, 4], c[pose, 5] = (u(k) * LIMIT["pitch"])[pose], (u(k) * LIMIT["roll"])[pose]
-        fwd, side, spin, arc = pick(.14, .30), pick(.30, .42), pick(.42, .54), pick(.54, .64)
+        fwd, side, spin, arc = pick(.17, .31), pick(.31, .42), pick(.42, .52), pick(.52, .62)
         c[:, 0] += speed() * LIMIT["vx"] * fwd
         c[:, 1] += speed() * LIMIT["vy"] * side
         c[:, 2] += speed() * LIMIT["wz"] * spin
         v = speed() * LIMIT["vx"]
         c[:, 0] += v * arc
         c[:, 2] += v.abs() * u(k) / .35 * arc                   # 旋回半径 0.35 m 以上
-        walk = pick(.64, .84)
+        walk = pick(.62, .80)
         ang, r = u(k) * math.pi, (.3 + .7 * u(k).abs()) * LIMIT["walk_v"] * (u(k) > -.7)
         c[:, 0] += r * ang.cos() * walk
         c[:, 1] += r * ang.sin() * walk
         c[:, 2] += u(k) * LIMIT["walk_wz"] * (u(k) > 0) * walk
         c[:, 6] = walk.float()
-        lift, right = pick(.84, .96), u(k) > 0
+        lift, right = pick(.80, .96), u(k) > 0
         c[:, 7], c[:, 8] = (lift & right).float(), (lift & ~right).float()
         self.goal[ids] = c                                      # 残り 4% は静止
         self.cmd_t[ids] = torch.randint(100, 300, (k,), device=self.device, generator=self.g)
@@ -235,6 +235,14 @@ class TachikomaEnv:
         lat = self.wvel[:, :, 0] * head.cos() + self.wvel[:, :, 1] * head.sin()
         speed = self.wvel[:, :, :2].norm(dim=2)
         slip = (on * torch.where(walk[:, None] > 0, speed, lat.abs())).sum(1)
+        # 指令どおりに動いたら車輪が軸方向へ引きずられる量。脚を転がれる向きへ向ける手がかり
+        rx = self.wpos[:, :, 0] - self.qpos[:, :1]
+        ry = self.wpos[:, :, 1] - self.qpos[:, 1:2]
+        gx = (cy * c[:, 0] - sy * c[:, 1])[:, None] - c[:, 2:3] * ry
+        gy = (sy * c[:, 0] + cy * c[:, 1])[:, None] + c[:, 2:3] * rx
+        align = (gx * head.cos() + gy * head.sin()).abs().sum(1) * (1 - walk)
+        eh = self.height - c[:, 3]
+        soft = 1 - .7 * lifting                                 # 脚を上げる間は体の傾きを許す
         # 歩行の足並み
         s = torch.sin(self.phase[:, None] + self.leg_phase)
         swing = (s > 0).float()
@@ -252,14 +260,16 @@ class TachikomaEnv:
         tq = (17.8 * (ctrl[:, :12] - servo)).clamp(-1.91, 1.91)
         p = dict(
             alive=torch.full_like(ev, .3),
-            lin=1.2 * ex(-ev / .01) + 1. * ex(-ev / .08),
+            lin=1.2 * ex(-ev / .01) + 1. * ex(-ev / .08) - .8 * (ev + 1e-6).sqrt(),
             yaw=.8 * ex(-ew / .1) + .5 * ex(-ew / 1.5),
-            height=.4 * ex(-((self.height - c[:, 3]) / .012) ** 2),
-            tilt=.7 * ex(-eg / .006),
+            align=-1.2 * align,
+            height=soft * (.4 * ex(-(eh / .008) ** 2) + .4 * ex(-(eh / .025) ** 2)),
+            tilt=soft * .5 * ex(-eg / .004) + .5 * ex(-eg / .04),
             slip=-1.2 * slip,
             grip=-.25 * (1 - walk) * ((1 - on) * (1 - up)).sum(1),
-            gait=walk * (1.0 * match - .5 * clear),
-            lift=lifting * (1.2 * ex(-(lift_err / .03) ** 2) - .3 * (up * on).sum(1)),
+            gait=walk * (1.2 * match - .9 * clear),
+            lift=lifting * (1.5 * (1 - lift_err / LIFT_H).clamp(0, 1) + .8 * ex(-(lift_err / .02) ** 2)
+                            - .5 * (up * (self.touch / 4.5).clamp(max=1.5)).sum(1)),
             wheel=-.0012 * ((1 - wheels)[:, None] * self.wv.abs()).sum(1),
             scrape=-.3 * (self.leg_touch > .3).float().sum(1),
             limit=-2. * near,

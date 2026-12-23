@@ -89,24 +89,33 @@ TOUR = [("drive", {}, 3), ("drive", dict(speed=-.3), 2.5), ("strafe", {}, 2.5), 
 
 
 def table(net, servo):
-    print(f"{'動作':<22}{'指令':<26}{'実測 (後半の平均)':<44}{'最大トルク':<9}最高速  前後の足の間隔  車輪以外の接地")
+    """動作ごとに、指令と実測の平均、時間変化も含めた追従誤差 (二乗平均) を出す。"""
+    keys = ("vx", "vy", "wz", "dz", "pitch", "roll")
+    unit = dict(dz=("mm", 1000), pitch=("度", 57.3), roll=("度", 57.3))
     for name, kw, sec in TOUR:
         r = SimRobot(net, servo)
-        rows, fell, tq, sp = [], False, 0, 0
-        for i in range(int((sec + 1) / r.dt)):
+        rows, cmds = [], []
+        for i in range(int(sec / r.dt)):
             r.set_command(command(name, i * r.dt, **kw))
             r.tick()
-            s = r.state()
-            rows.append(s)
-            fell |= s["fallen"]
-            tq, sp = max(tq, abs(s["torque"]).max()), max(sp, abs(r.d.qvel[r.vi]).max())
-        h = rows[len(rows) // 2:]
-        c = command(name, sec * .5, **kw)
-        ask = " ".join(f"{k}={v:.2f}" for k, v in c.items() if v)
-        got = " ".join(f"{k}={np.mean([x[k] for x in h]):+.2f}" for k in ("vx", "vy", "wz", "pitch", "roll"))
-        got += f" dz={np.mean([x['dz'] for x in h])*1000:+.0f}mm"
-        up = np.array([x["wheel_h"] for x in h]).max(0) * 1000
-        print(f"{name:<10}{str(kw or ''):<26}{ask:<34}{got}  足{up.round().astype(int)}mm {tq:.2f}N·m {sp:.1f}rad/s {min(x['gap'] for x in rows)*1000:.0f}mm {np.mean([x['scrape'] > 0 for x in rows]):.0%} {'転倒' if fell else 'OK'}")
+            if i * r.dt > .8:                                   # 動き出しの 0.8 秒は除く
+                rows.append(r.state())
+                cmds.append(r.cmd.copy())
+        c = np.array(cmds)
+        out = []
+        for k in keys:
+            u, f = unit.get(k, ("", 1))
+            got, ask = np.array([x[k] for x in rows]) * f, c[:, CMD.index(k)] * f
+            err = np.sqrt(np.mean((got - ask) ** 2))
+            if abs(ask).max() > 1e-3 or err > dict(vx=.05, vy=.05, wz=.15, dz=6, pitch=3, roll=3)[k]:
+                out.append(f"{k} {ask.mean():+.2f}→{got.mean():+.2f}{u} (誤差{err:.2f})")
+        foot = np.array([x["wheel_h"] for x in rows]) * 1000
+        if c[:, 6:].any():
+            out.append("足の高さ 最大" + "/".join(f"{x:.0f}" for x in foot.max(0)) + " 平均" + "/".join(f"{x:.0f}" for x in foot.mean(0)) + "mm")
+        tq = np.array([abs(x["torque"]) for x in rows])
+        print(f"{name:<8}{' '.join(map(str, kw.values())):<10}{'転倒 ' if any(x['fallen'] for x in rows) else ''}{'、'.join(out) or '静止'}"
+              f" | トルク 平均{tq.mean():.2f} 最大{tq.max():.2f}N·m、足間隔{min(x['gap'] for x in rows)*1000:.0f}mm、"
+              f"車輪以外の接地{np.mean([x['scrape'] > 0 for x in rows]):.0%}")
 
 
 def video(net, servo, path, only=None, size=(960, 540)):

@@ -58,6 +58,25 @@ def _robot_dir():
     return dst
 
 
+def _foot_points(stl, out, r=.002):
+    """足先の形状から、床に最初に触れる点を傾きごとに拾う。"""
+    raw = stl.read_bytes()
+    tri = np.dtype([("n", "<3f4"), ("v", "<9f4"), ("a", "<u2")])
+    v = np.frombuffer(raw, tri, int.from_bytes(raw[80:84], "little"), 84)["v"].reshape(-1, 3).astype(float)
+    side = np.array([-out[1], out[0], 0])
+    pts = []
+    for lean, axis in ((25, out), (50, out), (75, out), (-30, out), (-60, out), (35, side), (-35, side)):
+        a = np.deg2rad(lean)
+        d = np.sin(a) * axis - np.cos(a) * np.array([0, 0, 1.])
+        p = v[np.argmax(v @ d)] - r * d
+        # 左右の爪のように同じ高さの点は中央にまとめない (左右対称を保つため軸上に寄せる)
+        if axis is out:
+            p = p - side * (p @ side)
+        if all(np.linalg.norm(p - q) > .003 for q in pts):
+            pts.append(p)
+    return pts
+
+
 def build_spec(p: Params = Params(), visual: bool = False, robot_dir=None) -> mujoco.MjSpec:
     robot_dir = Path(robot_dir or _robot_dir())
     urdf = (robot_dir / "tachikoma.urdf").read_text(encoding="utf-8")
@@ -82,7 +101,7 @@ def build_spec(p: Params = Params(), visual: bool = False, robot_dir=None) -> mu
                    friction=[p.friction, .005, .0001], contype=1, conaffinity=0)
 
     def is_visual(g):
-        return g.type == mujoco.mjtGeom.mjGEOM_MESH and not g.name.endswith("_col")
+        return g.type == mujoco.mjtGeom.mjGEOM_MESH
 
     # contype/conaffinity: 床1 / 胴体2 / 脚は床と胴体に当たる。脚どうしは下の leg_leg で見る
     for g in base.geoms:
@@ -101,10 +120,10 @@ def build_spec(p: Params = Params(), visual: bool = False, robot_dir=None) -> mu
             body.add_geom(name=f"{leg}_{name}_col", type=mujoco.mjtGeom.mjGEOM_CAPSULE,
                           fromto=[*a, *b], size=[r, 0, 0], contype=4 if name == "shin" else 0,
                           conaffinity=3 | (4 if name == "shin" else 0), group=3, mass=0)
-        # 車輪より先にフォークや爪が床に付かないかを、形状の凸包で見る
-        s.add_mesh(name=f"{leg}_foot_hull", file=(robot_dir / f"meshes/{leg}_foot.stl").as_posix())
-        foot.add_geom(name=f"{leg}_foot_col", type=mujoco.mjtGeom.mjGEOM_MESH, meshname=f"{leg}_foot_hull",
-                      contype=0, conaffinity=1, group=3, mass=0)
+        # 車輪より先にフォークや爪が床に付かないかを、出っ張りに置いた小球で見る (凸包より速い)
+        for i, c in enumerate(_foot_points(robot_dir / f"meshes/{leg}_foot.stl", out)):
+            foot.add_geom(name=f"{leg}_foot{i}_col", type=mujoco.mjtGeom.mjGEOM_SPHERE, pos=c,
+                          size=[.002, 0, 0], contype=0, conaffinity=1, group=3, mass=0)
         for g in wheel.geoms:
             if not is_visual(g):
                 g.name = f"{leg}_tire"
@@ -178,7 +197,7 @@ def _decorate(s):
                  shin=[.13, .33, .75, 1], foot=[.45, .47, .5, 1], wheel=[.08, .08, .09, 1])
     for b in s.bodies:
         for g in b.geoms:
-            if g.type == mujoco.mjtGeom.mjGEOM_MESH and not g.name.endswith("_col"):
+            if g.type == mujoco.mjtGeom.mjGEOM_MESH:
                 g.rgba = color[b.name.split("_")[-1]]
                 g.group, g.contype, g.conaffinity = 2, 0, 0
     # 目の位置が分かるように白い球を足す (見た目だけ、質量なし)
