@@ -77,6 +77,8 @@ class SimRobot:
             joints=d.qpos[self.qi].copy(), wheels=d.qpos[self.wq].copy(), wheel_vel=d.qvel[self.wi].copy(),
             wheel_h=d.sensordata[6:18].reshape(4, 3)[:, 2] - M.WHEEL_R,
             torque=d.actuator_force[:12].copy(), touch=d.sensordata[30:34].copy(),
+            scrape=int((d.sensordata[35:47] > .3).sum()),
+            gap=float(np.linalg.norm(np.diff(d.sensordata[6:18].reshape(4, 3)[[[0, 2], [1, 3]], :2], axis=1), axis=2).min()),
             fallen=bool(g[2] > -.7 or d.sensordata[34] > .5))
 
 
@@ -87,7 +89,7 @@ TOUR = [("drive", {}, 3), ("drive", dict(speed=-.3), 2.5), ("strafe", {}, 2.5), 
 
 
 def table(net, servo):
-    print(f"{'動作':<22}{'指令':<26}{'実測 (後半の平均)':<44}{'最大トルク':<9}最高速  転倒")
+    print(f"{'動作':<22}{'指令':<26}{'実測 (後半の平均)':<44}{'最大トルク':<9}最高速  前後の足の間隔  車輪以外の接地")
     for name, kw, sec in TOUR:
         r = SimRobot(net, servo)
         rows, fell, tq, sp = [], False, 0, 0
@@ -104,7 +106,7 @@ def table(net, servo):
         got = " ".join(f"{k}={np.mean([x[k] for x in h]):+.2f}" for k in ("vx", "vy", "wz", "pitch", "roll"))
         got += f" dz={np.mean([x['dz'] for x in h])*1000:+.0f}mm"
         up = np.array([x["wheel_h"] for x in h]).max(0) * 1000
-        print(f"{name:<10}{str(kw or ''):<26}{ask:<34}{got}  足{up.round().astype(int)}mm {tq:.2f}N·m {sp:.1f}rad/s {'転倒' if fell else 'OK'}")
+        print(f"{name:<10}{str(kw or ''):<26}{ask:<34}{got}  足{up.round().astype(int)}mm {tq:.2f}N·m {sp:.1f}rad/s {min(x['gap'] for x in rows)*1000:.0f}mm {np.mean([x['scrape'] > 0 for x in rows]):.0%} {'転倒' if fell else 'OK'}")
 
 
 def video(net, servo, path, only=None, size=(960, 540)):

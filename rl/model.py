@@ -32,9 +32,10 @@ class Params:
     servo_friction: float = 0.05
     wheel_stall: float = 0.06       # N20 の目安
     wheel_noload: float = 40.0      # rad/s (約 380 rpm)
-    sus_k: float = 1200.0           # 足首サス。CAD 側で未設計なので仮値
+    sus_k: float = 1200.0           # 足首サス。CAD の設計値 (ばねは未購入)
     sus_preload: float = 2.4        # N
     sus_c: float = 8.0
+    sus_armature: float = .025      # kg。0 だと 4 ms 刻みで接地が振動するので、数値を安定させるために足す
     friction: float = 0.8
     timestep: float = 0.004
 
@@ -81,7 +82,7 @@ def build_spec(p: Params = Params(), visual: bool = False, robot_dir=None) -> mu
                    friction=[p.friction, .005, .0001], contype=1, conaffinity=0)
 
     def is_visual(g):
-        return g.type == mujoco.mjtGeom.mjGEOM_MESH
+        return g.type == mujoco.mjtGeom.mjGEOM_MESH and not g.name.endswith("_col")
 
     # contype/conaffinity: 床1 / 胴体2 / 脚は床と胴体に当たる。脚どうしは下の leg_leg で見る
     for g in base.geoms:
@@ -100,10 +101,10 @@ def build_spec(p: Params = Params(), visual: bool = False, robot_dir=None) -> mu
             body.add_geom(name=f"{leg}_{name}_col", type=mujoco.mjtGeom.mjGEOM_CAPSULE,
                           fromto=[*a, *b], size=[r, 0, 0], contype=4 if name == "shin" else 0,
                           conaffinity=3 | (4 if name == "shin" else 0), group=3, mass=0)
-        # 足首の飾り (内側に伸びる銃身) が地面を擦らないかを見る
-        foot.add_geom(name=f"{leg}_foot_col", type=mujoco.mjtGeom.mjGEOM_CAPSULE,
-                      fromto=[*(-.008 * out + [0, 0, -.017]), *(-.034 * out + [0, 0, -.0165])],
-                      size=[.007, 0, 0], contype=0, conaffinity=3, group=3, mass=0)
+        # 車輪より先にフォークや爪が床に付かないかを、形状の凸包で見る
+        s.add_mesh(name=f"{leg}_foot_hull", file=(robot_dir / f"meshes/{leg}_foot.stl").as_posix())
+        foot.add_geom(name=f"{leg}_foot_col", type=mujoco.mjtGeom.mjGEOM_MESH, meshname=f"{leg}_foot_hull",
+                      contype=0, conaffinity=1, group=3, mass=0)
         for g in wheel.geoms:
             if not is_visual(g):
                 g.name = f"{leg}_tire"
@@ -123,6 +124,7 @@ def build_spec(p: Params = Params(), visual: bool = False, robot_dir=None) -> mu
             a.forcelimited, a.forcerange = True, [-stall, stall]
         j = s.joint(f"{leg}_ankle_sus")
         j.stiffness, j.damping = [p.sus_k, 0, 0], [p.sus_c, 0, 0]
+        j.armature = p.sus_armature
         j.springref = p.sus_preload / p.sus_k
         j.actfrclimited = False
         j = s.joint(f"{leg}_wheel")
@@ -176,7 +178,7 @@ def _decorate(s):
                  shin=[.13, .33, .75, 1], foot=[.45, .47, .5, 1], wheel=[.08, .08, .09, 1])
     for b in s.bodies:
         for g in b.geoms:
-            if g.type == mujoco.mjtGeom.mjGEOM_MESH:
+            if g.type == mujoco.mjtGeom.mjGEOM_MESH and not g.name.endswith("_col"):
                 g.rgba = color[b.name.split("_")[-1]]
                 g.group, g.contype, g.conaffinity = 2, 0, 0
     # 目の位置が分かるように白い球を足す (見た目だけ、質量なし)

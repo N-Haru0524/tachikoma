@@ -99,7 +99,7 @@ class WarpSim:
             for k, v in fields.items():
                 old = getattr(self.mw, k)
                 setattr(self.mw, k, wp.array(v.astype(np.float32), dtype=old.dtype))
-            self.d = mjw.make_data(m, nworld=n, nconmax=24, njmax=110)
+            self.d = mjw.make_data(m, nworld=n, nconmax=32, njmax=160)
             if wp.get_device(device).is_cuda:
                 with wp.ScopedCapture() as cap:
                     self._sub()

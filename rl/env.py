@@ -245,6 +245,8 @@ class TachikomaEnv:
         servo = self.jq
         near = ((servo - (self.hi - .04)).clamp(min=0) + ((self.lo + .04) - servo).clamp(min=0))
         near = near.view(-1, 4, 3)[:, :, 1:].sum((1, 2))         # 旋回は端まで使ってよい
+        # 同じ側の前後の足先は、爪 (左右 30 mm ずつ) が当たらない距離を保つ
+        gap = (self.wpos[:, [0, 1], :2] - self.wpos[:, [2, 3], :2]).norm(dim=2)
         dev = servo.view(-1, 4, 3)
         still = (c[:, :3].abs().sum(1) < .02).float() * (1 - walk)
         tq = (17.8 * (ctrl[:, :12] - servo)).clamp(-1.91, 1.91)
@@ -261,6 +263,7 @@ class TachikomaEnv:
             wheel=-.0012 * ((1 - wheels)[:, None] * self.wv.abs()).sum(1),
             scrape=-.3 * (self.leg_touch > .3).float().sum(1),
             limit=-2. * near,
+            apart=-20. * (.08 - gap).clamp(min=0).sum(1),
             posture=-.12 * (dev[:, :, 1:] ** 2 * (1 - up)[:, :, None]).sum((1, 2))
                     - .08 * still * (dev[:, :, 0] ** 2).sum(1),
             torque=-.012 * (tq ** 2).sum(1),
