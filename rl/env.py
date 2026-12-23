@@ -294,7 +294,10 @@ class TachikomaEnv:
         ry = self.wpos[:, :, 1] - self.qpos[:, 1:2]
         gx = (cy * c[:, 0] - sy * c[:, 1])[:, None] - c[:, 2:3] * ry
         gy = (sy * c[:, 0] + cy * c[:, 1])[:, None] + c[:, 2:3] * rx
-        align = (gx * head.cos() + gy * head.sin()).abs().sum(1) * (1 - walk)
+        # 角度で測る (内積のままだと、真逆を向いたときに勾配が消えて抜け出せない)
+        gn = (gx ** 2 + gy ** 2).sqrt()
+        off = torch.asin(((gx * head.cos() + gy * head.sin()).abs() / (gn + 1e-6)).clamp(max=1.))
+        align = (off * (gn / .15).clamp(max=1.)).sum(1) * (1 - walk)
         eh = self.height - c[:, 3]
         soft = 1 - .7 * (lifting > 0).float()                                 # 脚を上げる間は体の傾きを許す
         # 歩行の足並み
@@ -321,7 +324,7 @@ class TachikomaEnv:
             alive=torch.full_like(ev, .3),
             lin=1.2 * ex(-ev / .01) + 1. * ex(-ev / .08) - .8 * (ev + 1e-6).sqrt(),
             yaw=.8 * ex(-ew / .1) + .5 * ex(-ew / 1.5),
-            align=-1.2 * align,
+            align=-.45 * align,
             height=soft * (.4 * ex(-(eh / .008) ** 2) + .4 * ex(-(eh / .025) ** 2)),
             tilt=soft * .5 * ex(-eg / .004) + .5 * ex(-eg / .04),
             slip=-1.2 * slip,
