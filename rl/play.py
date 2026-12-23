@@ -64,7 +64,8 @@ class SimRobot:
         self.last = a
         self.target = servo_target(torch.tensor(a)[None], self.target)
         c = self.target[0].numpy()
-        d.ctrl[:12], d.ctrl[12:] = np.clip(c[:12], self.lo, self.hi), np.clip(c[12:], -33, 33)
+        self.target[0, :12] = torch.tensor(np.clip(c[:12], self.lo, self.hi), dtype=torch.float)
+        d.ctrl[:12], d.ctrl[12:] = self.target[0, :12].numpy(), np.clip(c[12:], -33, 33)
         for _ in range(self.sub):
             mujoco.mj_step(self.m, d)
 

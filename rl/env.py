@@ -215,8 +215,10 @@ class TachikomaEnv:
         use = torch.where(self.delay, self.sent, a)             # 半分の環境は通信遅れ 20 ms
         self.sent = a
         self.target = servo_target(use, self.target)
+        # 可動域の外を狙った目標は、その場で端に戻す (外に溜めると戻りが遅れる)
+        self.over = ((self.target[:, :12] - self.hi).clamp(min=0) + (self.lo - self.target[:, :12]).clamp(min=0)).sum(1)
+        self.target[:, :12] = torch.max(torch.min(self.target[:, :12], self.hi), self.lo)
         ctrl = self.target.clone()
-        ctrl[:, :12] = torch.max(torch.min(ctrl[:, :12], self.hi), self.lo)
         ctrl[:, 12:] = ctrl[:, 12:].clamp(-33, 33)
         # 指令は急に変えず、なめらかに追わせる
         goal = self.goal.clone()
@@ -305,7 +307,8 @@ class TachikomaEnv:
         lift_err = ((torch.cat([lift, torch.zeros_like(lift)], 1) > 0) * (wz - want).abs()).sum(1)
         margin = self._margin(lift)
         servo = self.jq
-        near = ((servo - (self.hi - .04)).clamp(min=0) + ((self.lo + .04) - servo).clamp(min=0))
+        # 端に押し付けて止める動きを覚えないよう、股上下と膝は端の手前 0.12 rad から罰する
+        near = ((servo - (self.hi - .12)).clamp(min=0) + ((self.lo + .12) - servo).clamp(min=0))
         near = near.view(-1, 4, 3)[:, :, 1:].sum((1, 2))         # 旋回は端まで使ってよい
         # 同じ側の前後の足先は、爪 (左右 30 mm ずつ) が当たらない距離を保つ
         gap = (self.wpos[:, [0, 1], :2] - self.wpos[:, [2, 3], :2]).norm(dim=2)
@@ -330,9 +333,9 @@ class TachikomaEnv:
             shift=(lifting > 0) * 1.0 * (margin / .02).clamp(-2, 1),
             wheel=-.0012 * ((1 - wheels)[:, None] * self.wv.abs()).sum(1),
             scrape=-.3 * (self.leg_touch > .3).float().sum(1),
-            limit=-2. * near,
+            limit=-3. * near - 1.5 * self.over,
             apart=-20. * (.08 - gap).clamp(min=0).sum(1),
-            posture=-.05 * (pose_dev[:, :, 1:] ** 2 * (1 - up)[:, :, None]).sum((1, 2))
+            posture=-.1 * (pose_dev[:, :, 1:] ** 2 * (1 - up)[:, :, None]).sum((1, 2))
                     - .08 * still * (dev[:, :, 0] ** 2).sum(1),
             torque=-.012 * (tq ** 2).sum(1),
             jvel=-.0025 * (self.jv ** 2).sum(1) - .006 * ((self.jv - self.last_jv) ** 2).sum(1),

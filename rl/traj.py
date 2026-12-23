@@ -60,7 +60,9 @@ def knee(path):
     for label, _, _, sec in TOUR:
         a, b = int(round((i + 25) / EVERY)), int(round((i + sec * 50) / EVERY))
         r = np.ptp(g[a:b], 0).mean(0)
-        print(f"{label}: 旋回 {r[0]:.0f} 上下 {r[1]:.0f} 膝 {r[2]:.0f} 度")
+        m = g[a:b].mean(0)
+        print(f"{label}: 振れ幅 旋回 {r[0]:.0f} 上下 {r[1]:.0f} 膝 {r[2]:.0f} 度、平均 (旋回/上下/膝) "
+              + " ".join(f"{n} {x[0]:+.0f}/{x[1]:+.0f}/{x[2]:+.0f}" for n, x in zip(("右前", "左前", "右後", "左後"), m)))
         i += (sec + REST) * 50
 
 

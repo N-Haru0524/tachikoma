@@ -21,7 +21,7 @@ class ActorCritic(nn.Module):
         super().__init__()
         self.pi, self.vf = mlp(N_OBS, hidden, NA), mlp(N_PRIV, hidden, 1)
         self.pi[-1].weight.data *= .01
-        self.logstd = nn.Parameter(torch.full((8,), -.3))        # 前後 x (旋回, 上下, 膝, 車輪)
+        self.logstd = nn.Parameter(torch.full((8,), -.7))        # 前後 x (旋回, 上下, 膝, 車輪)
         self.register_buffer("op", torch.tensor(OBS_PERM), persistent=False)
         self.register_buffer("os", torch.tensor(OBS_SIGN, dtype=torch.float), persistent=False)
         self.register_buffer("ap", torch.tensor(ACT_PERM), persistent=False)
@@ -39,7 +39,7 @@ class ActorCritic(nn.Module):
         return VSCALE * .5 * (a + b)[:, 0]
 
     def std(self):
-        return self.logstd.clamp(-2.5, .3).exp()[self.si]
+        return self.logstd.clamp(-2.5, -.4).exp()[self.si]
 
     def dist(self, o):
         return torch.distributions.Normal(self.mean(o), self.std(), validate_args=False)
