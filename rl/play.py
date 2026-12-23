@@ -122,6 +122,27 @@ def table(net, servo):
               f"車輪以外の接地{np.mean([x['scrape'] > 0 for x in rows]):.0%}")
 
 
+def loads(net, servo):
+    """サーボ選定用: 動作ごと・関節の種類ごとのトルクと角速度 (50 Hz で採取、動き出しも含む)。"""
+    stall = M.SERVO[servo][0]
+    print("動作,関節,トルク最大,トルク99%,トルク実効,角速度最大,角速度99%,上限張り付き%  (N·m, rad/s)")
+    for name, kw, sec in TOUR:
+        r = SimRobot(net, servo)
+        tq, wv, wt, ww = [], [], [], []
+        for i in range(int(sec / r.dt)):
+            r.set_command(command(name, i * r.dt, **kw))
+            r.tick()
+            tq.append(abs(r.d.actuator_force[:12]).reshape(4, 3))
+            wv.append(abs(r.d.qvel[r.vi]).reshape(4, 3))
+            wt.append(abs(r.d.actuator_force[12:]))
+            ww.append(abs(r.d.qvel[r.wi]))
+        tq, wv, wt, ww = map(np.array, (tq, wv, wt, ww))
+        rows = [(j, tq[:, :, k], wv[:, :, k], stall) for k, j in enumerate(M.JOINTS)] + [("wheel", wt, ww, r.m.actuator_forcerange[12, 1])]
+        for j, t, v, lim in rows:
+            print(f"{name} {' '.join(map(str, kw.values()))},{j},{t.max():.3f},{np.percentile(t, 99):.3f},{np.sqrt((t ** 2).mean()):.3f},"
+                  f"{v.max():.2f},{np.percentile(v, 99):.2f},{(t > .98 * lim).mean() * 100:.1f}")
+
+
 def video(net, servo, path, only=None, size=(960, 540)):
     import imageio.v2 as imageio
     from PIL import Image, ImageDraw, ImageFont
@@ -164,6 +185,10 @@ if __name__ == "__main__":
     ap.add_argument("ckpt")
     ap.add_argument("--video")
     ap.add_argument("--only", nargs="*")
+    ap.add_argument("--loads", action="store_true", help="サーボ選定用のトルクと角速度の表")
     a = ap.parse_args()
     net, servo = load_policy(a.ckpt)
-    video(net, servo, a.video, a.only) if a.video else table(net, servo)
+    if a.loads:
+        loads(net, servo)
+    else:
+        video(net, servo, a.video, a.only) if a.video else table(net, servo)
