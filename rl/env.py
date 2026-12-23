@@ -59,18 +59,51 @@ def _obs_mirror():
 OBS_PERM, OBS_SIGN = _obs_mirror()
 
 
-def servo_target(action, prev, jq, jv):
+HIP_XY = torch.tensor([[.0665, -.0665], [.0665, .0665], [-.0665, -.0665], [-.0665, .0665]])
+AZ = torch.tensor(M.AZIMUTH, dtype=torch.float)
+YAW_LO = torch.deg2rad(torch.tensor([-60., -45., -45., -60.]))
+YAW_HI = torch.deg2rad(torch.tensor([45., 60., 60., 45.]))
+
+
+def wheel_base(cmd, jq):
+    """走行の指令から幾何で決まる分: 車輪が転がれる脚の向きと、車輪の回転速度。
+
+    車輪は脚の向きと直角にしか転がれないので、進みたい向きに合わせて脚を旋回させる必要がある。
+    これは計算で決まるので方策に探させず、方策にはここからの差分だけを出させる。
+    戻り値は (脚の旋回角 [n,4]、車輪の速度 [n,4])。歩行の指令のときは 0。
+    """
+    dev = cmd.device
+    q = jq.view(-1, 4, 3)
+    reach = .034 + .068 * torch.cos(math.radians(25) - q[:, :, 1]) + .112 * torch.sin(math.radians(8) - q[:, :, 1] - q[:, :, 2])
+    ang = AZ.to(dev) + q[:, :, 0]                                   # 今の脚の向き
+    rx = HIP_XY[:, 0].to(dev) + reach * ang.cos()
+    ry = HIP_XY[:, 1].to(dev) + reach * ang.sin()
+    on = (1 - cmd[:, 6:7]).clamp(0, 1)
+    vx = (cmd[:, 0:1] - cmd[:, 2:3] * ry) * on                      # 車輪の位置で必要な速度
+    vy = (cmd[:, 1:2] + cmd[:, 2:3] * rx) * on
+    sp = (vx ** 2 + vy ** 2).sqrt()
+    yaw = torch.atan2(vy, vx) - AZ.to(dev) - math.pi / 2            # 転がる向き (脚の向き + 90 度) を合わせる
+    yaw = torch.remainder(yaw + math.pi / 2, math.pi) - math.pi / 2  # 逆回しでもよいので ±90 度に畳む
+    yaw = torch.max(torch.min(yaw, YAW_HI.to(dev)), YAW_LO.to(dev)) * (sp / .08).clamp(max=1.)
+    wheel = (vx * ang.sin() - vy * ang.cos()) / M.WHEEL_R           # 今の脚の向きで転がれる成分だけ回す
+    return yaw, wheel, reach
+
+
+def servo_target(action, prev, jq, jv, cmd):
     """方策の出力 -> サーボの目標角と車輪の目標速度。
 
-    prev は前回の目標 (なめらかにつなぐため)、jq と jv はサーボの今の角度と角速度。
-    脚を旋回させると車輪は地面の上を円弧に動くので、その分の回転を車輪に足しておく。
+    prev は前回の目標 (なめらかにつなぐため)、jq と jv はサーボの今の角度と角速度、cmd は指令。
+    方策の出力は、構えの姿勢と wheel_base の値からの差分として足す。
+    脚を旋回させると車輪は地面の上を円弧に動くので、その分の回転も車輪に足しておく。
     これがないと、車輪が踏ん張ったまま脚を振ることになり、胴体が押されて動いてしまう。
     """
-    a = action.clamp(-4, 4) * ACT_SCALE.to(action.device) + STANCE.to(action.device)
-    q, v = jq.view(-1, 4, 3), jv.view(-1, 4, 3)
-    reach = .034 + .068 * torch.cos(math.radians(25) - q[:, :, 1]) + .112 * torch.sin(math.radians(8) - q[:, :, 1] - q[:, :, 2])
-    wheel = a[:, 12:] - reach / M.WHEEL_R * v[:, :, 0]
-    return torch.cat([SMOOTH * prev[:, :12] + (1 - SMOOTH) * a[:, :12], wheel], 1)
+    dev = action.device
+    a = action.clamp(-4, 4) * ACT_SCALE.to(dev) + STANCE.to(dev)
+    yaw, wheel, reach = wheel_base(cmd, jq)
+    servo = a[:, :12].clone()
+    servo[:, 0::3] = torch.max(torch.min(servo[:, 0::3] + yaw, YAW_HI.to(dev)), YAW_LO.to(dev))
+    wheel = a[:, 12:] + wheel - reach / M.WHEEL_R * jv.view(-1, 4, 3)[:, :, 0]
+    return torch.cat([SMOOTH * prev[:, :12] + (1 - SMOOTH) * servo, wheel], 1)
 
 
 def lift_height(cmd):
@@ -222,7 +255,7 @@ class TachikomaEnv:
         a = action.clamp(-4, 4)
         use = torch.where(self.delay, self.sent, a)             # 半分の環境は通信遅れ 20 ms
         self.sent = a
-        self.target = servo_target(use, self.target, self.jq, self.jv)
+        self.target = servo_target(use, self.target, self.jq, self.jv, self.cmd)
         # 可動域の外を狙った目標は、その場で端に戻す (外に溜めると戻りが遅れる)
         self.over = ((self.target[:, :12] - self.hi).clamp(min=0) + (self.lo - self.target[:, :12]).clamp(min=0)).sum(1)
         self.target[:, :12] = torch.max(torch.min(self.target[:, :12], self.hi), self.lo)
