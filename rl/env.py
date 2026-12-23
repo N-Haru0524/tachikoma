@@ -92,7 +92,7 @@ class TachikomaEnv:
         self.last, self.last2, self.sent = (torch.zeros(n, NA, device=dev) for _ in range(3))
         self.delay = torch.rand(n, 1, device=dev, generator=self.g) < (.5 * dr)
         self.enc_bias = (self._u(n, 12) * .03 * dr)
-        self.sums = {}
+        self.reg = 1.                   # 動きの粗さへの罰の強さ。学習の初めは弱くする (train.py)
         self.reset(torch.arange(n, device=dev))
         self.sim.step(torch.zeros(n, NA, device=dev))
         self._read(self.sim.read())
@@ -250,8 +250,8 @@ class TachikomaEnv:
         tq = (17.8 * (ctrl[:, :12] - servo)).clamp(-1.91, 1.91)
         p = dict(
             alive=torch.full_like(ev, .3),
-            lin=1.4 * ex(-ev / .01) + .6 * ex(-ev / .1),
-            yaw=.8 * ex(-ew / .1) + .3 * ex(-ew / 1.5),
+            lin=1.2 * ex(-ev / .01) + 1. * ex(-ev / .08),
+            yaw=.8 * ex(-ew / .1) + .5 * ex(-ew / 1.5),
             height=.4 * ex(-((self.height - c[:, 3]) / .012) ** 2),
             tilt=.7 * ex(-eg / .006),
             slip=-1.2 * slip,
@@ -269,4 +269,6 @@ class TachikomaEnv:
             smooth=-.012 * ((a - self.last) ** 2).sum(1)
                    - .006 * ((a - 2 * self.last + self.last2) ** 2).sum(1),
         )
+        for k in ("slip", "torque", "jvel", "smooth", "bounce", "posture"):
+            p[k] = p[k] * self.reg
         return sum(p.values()), p

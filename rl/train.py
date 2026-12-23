@@ -53,6 +53,7 @@ def main():
     for it in range(it0, a.iters):
         B = {k: [] for k in ("obs", "priv", "act", "logp", "mean", "val", "rew", "done")}
         parts, falls = {}, 0.
+        env.reg = min(1., .15 + .85 * it * a.envs * H / 60e6)    # 6000 万歩かけて本来の強さへ
         with torch.no_grad():
             std = net.std()
             for _ in range(H):
