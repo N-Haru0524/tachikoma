@@ -1,3 +1,5 @@
 runs/
 *.mp4
 robot/export/
+*.pt
+checkpoints/
