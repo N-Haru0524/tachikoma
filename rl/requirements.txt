@@ -4,3 +4,5 @@ numpy
 torch
 imageio
 imageio-ffmpeg
+mcp>=2
+pillow

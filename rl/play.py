@@ -38,8 +38,12 @@ class SimRobot:
         self.qi, self.vi = [j.qposadr[0] for j in J], [j.dofadr[0] for j in J]
         self.wi, self.wq = [j.dofadr[0] for j in W], [j.qposadr[0] for j in W]
         self.lo, self.hi = np.array([j.range for j in J]).T
+        self.reset()
+
+    def reset(self):
         self.goal, self.cmd = np.zeros(9), np.zeros(9)
         self.last, self.phase = np.zeros(16), 0.
+        mujoco.mj_resetData(self.m, self.d)
         mujoco.mj_forward(self.m, self.d)
 
     def set_command(self, c):
