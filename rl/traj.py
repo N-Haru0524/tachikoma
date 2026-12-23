@@ -49,7 +49,19 @@ def export(ckpt, path):
     with open(path, "w") as f:
         for i, s in enumerate(lines):
             f.write(f"{i:03d} {s} {zlib.crc32(s.encode()) & 0xffff:04x}\n")
+    knee(path)
     print(len(rows), "コマ", len(b), "文字", len(lines), "行 crc", f"{zlib.crc32(b.encode()):08x}")
+
+
+def knee(path):
+    """動作ごとの関節の振れ幅 (最大 - 最小、4 脚の平均、度)。"""
+    g = np.degrees(load(path)[:, 6:]).reshape(-1, 4, 3)
+    i = 0
+    for label, _, _, sec in TOUR:
+        a, b = int(round((i + 25) / EVERY)), int(round((i + sec * 50) / EVERY))
+        r = np.ptp(g[a:b], 0).mean(0)
+        print(f"{label}: 旋回 {r[0]:.0f} 上下 {r[1]:.0f} 膝 {r[2]:.0f} 度")
+        i += (sec + REST) * 50
 
 
 def load(path):
@@ -114,7 +126,7 @@ def render(path, out, notes=None, size=(960, 540), fps=25):
         dr = ImageDraw.Draw(im)
         dr.text((24, 18), TOUR[k][0], fill=(20, 30, 50), font=font)
         if note:
-            dr.text((24, 58), note, fill=(170, 40, 30) if "まだ" in note else (25, 105, 60), font=font)
+            dr.text((24, 58), note, fill=(170, 40, 30) if "ない" in note or "小さ" in note else (25, 105, 60), font=font)
         w.append_data(np.asarray(im))
     w.close()
 

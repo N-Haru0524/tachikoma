@@ -38,6 +38,7 @@ class Params:
     sus_armature: float = .025      # kg。0 だと 4 ms 刻みで接地が振動するので、数値を安定させるために足す
     friction: float = 0.8
     timestep: float = 0.004
+    ridges: bool = False            # 床に低い段 (敷居やコード) を置く。学習用
 
 
 def _robot_dir():
@@ -100,6 +101,18 @@ def build_spec(p: Params = Params(), visual: bool = False, robot_dir=None) -> mu
     world.add_geom(name="floor", type=mujoco.mjtGeom.mjGEOM_PLANE, size=[0, 0, .05],
                    friction=[p.friction, .005, .0001], contype=1, conaffinity=0)
 
+    if p.ridges:                    # x > 0.6 m の側だけに置き、反対側は平らなまま残す
+        rng = np.random.default_rng(0)
+        for i in range(20):
+            top, r = rng.uniform(.003, .008), .02
+            along_y = i % 2 == 0
+            c = [.8 + .28 * i, 0] if along_y else [3.4, -3 + .32 * i]
+            d = np.array([rng.uniform(-.15, .15), 1]) if along_y else np.array([1, rng.uniform(-.15, .15)])
+            a, b = np.array(c) - 2.8 * d, np.array(c) + 2.8 * d
+            world.add_geom(name=f"ridge{i}", type=mujoco.mjtGeom.mjGEOM_CAPSULE, size=[r, 0, 0],
+                           fromto=[*a, top - r, *b, top - r], contype=8, conaffinity=0,
+                           friction=[p.friction, .005, .0001])
+
     def is_visual(g):
         return g.type == mujoco.mjtGeom.mjGEOM_MESH
 
@@ -127,7 +140,7 @@ def build_spec(p: Params = Params(), visual: bool = False, robot_dir=None) -> mu
         for g in wheel.geoms:
             if not is_visual(g):
                 g.name = f"{leg}_tire"
-                g.contype, g.conaffinity, g.group = 0, 1, 3
+                g.contype, g.conaffinity, g.group = 0, 1 | 8, 3
                 g.friction = [p.friction, .005, .0001]
                 g.solref, g.solimp = [.008, 1], [.95, .99, .001, .5, 2]
 
@@ -175,6 +188,9 @@ def build_spec(p: Params = Params(), visual: bool = False, robot_dir=None) -> mu
     for part in ("thigh", "shin", "foot"):
         for leg in LEGS:
             touch(s.body(f"{leg}_{part}"), f"{leg}_{part}_touch", [0, 0, 0], .2)
+
+    sensor("com", T.mjSENS_SUBTREECOM, O.mjOBJ_BODY, "base")
+    sensor("comvel", T.mjSENS_SUBTREELINVEL, O.mjOBJ_BODY, "base")
 
     if visual:
         _decorate(s)

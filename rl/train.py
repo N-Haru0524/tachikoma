@@ -88,7 +88,7 @@ def main():
             (out / "progress.json").write_text(json.dumps(dict(
                 iter=it + 1, total=a.iters, elapsed_s=round(sec), eta_s=round(eta), reward=sum(parts.values()))))
             print(f"{it+1}/{a.iters} {(it+1-it0)*a.envs*H/sec:.0f}step/s 報酬{sum(parts.values()):.2f} "
-                  f"転倒{fpm:.2f}/分 kl{kl:.3f} lr{algo.lr:.1e} "
+                  f"転倒{fpm:.2f}/分 kl{kl:.3f} lr{algo.lr:.1e} std{net.std().mean():.2f} "
                   + " ".join(f"{k}{v:.2f}" for k, v in parts.items()), flush=True)
             save("latest.pt", it + 1)
         if (it + 1) % 500 == 0:

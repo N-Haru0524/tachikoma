@@ -11,7 +11,7 @@ import numpy as np
 import torch
 
 import model as M
-from env import ACT_SCALE, CMD, GAIT_HZ, build_obs, rotate_inv
+from env import CMD, GAIT_HZ, RATE, STANCE, build_obs, rotate_inv, servo_target
 from ppo import ActorCritic
 from skills import SKILLS, ZERO, command
 
@@ -26,7 +26,7 @@ def load_policy(path):
 class SimRobot:
     """方策 1 つとシミュレーション上の 1 台。実機版も同じ口 (set_command / tick / state) にする。"""
     dt = .02
-    RATE = np.array([.02, .02, .12, .002, .015, .015, 9, 9, 9])
+    RATE = np.array(RATE)
 
     def __init__(self, policy, servo="7.4V", visual=False):
         self.net = policy
@@ -44,6 +44,8 @@ class SimRobot:
         self.goal, self.cmd = np.zeros(9), np.zeros(9)
         self.last, self.phase = np.zeros(16), 0.
         mujoco.mj_resetData(self.m, self.d)
+        self.target = STANCE[None].clone()
+        self.d.qpos[self.qi] = STANCE[:12].numpy()
         mujoco.mj_forward(self.m, self.d)
 
     def set_command(self, c):
@@ -60,7 +62,8 @@ class SimRobot:
         with torch.no_grad():
             a = self.net.mean(o)[0].clamp(-4, 4).numpy()
         self.last = a
-        c = a * ACT_SCALE.numpy()
+        self.target = servo_target(torch.tensor(a)[None], self.target)
+        c = self.target[0].numpy()
         d.ctrl[:12], d.ctrl[12:] = np.clip(c[:12], self.lo, self.hi), np.clip(c[12:], -33, 33)
         for _ in range(self.sub):
             mujoco.mj_step(self.m, d)

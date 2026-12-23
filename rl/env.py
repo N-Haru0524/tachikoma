@@ -14,11 +14,16 @@ from sim import make_sim
 CMD = ["vx", "vy", "wz", "dz", "pitch", "roll", "walk", "lift_R", "lift_L"]
 NC, NA = len(CMD), 16
 N_OBS = 3 + 3 + NC + 2 + 12 + 12 + 4 + NA
-N_PRIV = N_OBS + 3 + 1 + 4 + 4
+N_PRIV = N_OBS + 3 + 1 + 4 + 4 + 2
 LIMIT = dict(vx=.4, vy=.4, wz=2.0, dz=(-.035, .025), pitch=.2, roll=.2,
              walk_v=.12, walk_wz=.6)
 CMD_SCALE = torch.tensor([2.5, 2.5, .6, 25., 4., 4., 1., 1., 1.])
 ACT_SCALE = torch.tensor([.4, .35, .4] * 4 + [12.] * 4)
+# 膝を軽く曲げた構え。膝を伸ばした CAD の立位は内側の可動域が 8 度しか残らず、膝を使えない。
+# 胴体の高さは CAD の立位と同じになる組み合わせ (股を下げ、膝を外へ開く)
+STANCE = torch.tensor([0., math.radians(4.7), math.radians(-15.)] * 4 + [0.] * 4)
+SMOOTH = .5             # サーボへの指令をならす強さ (0 でそのまま)
+RATE = [.014, .014, .08, .0015, .01, .01, 9, .035, .035]     # 指令が 1 歩 (20 ms) で変われる量
 GAIT_HZ = 1.6
 SWING_H = .03
 LIFT_H = .075
@@ -47,10 +52,23 @@ def _obs_mirror():
     add([0], [1])
     add(_leg, [1] * 4)
     add(_leg, [1] * 4)
+    add(range(2), [1, -1])
     return perm, sign
 
 
 OBS_PERM, OBS_SIGN = _obs_mirror()
+
+
+def servo_target(action, prev):
+    """方策の出力 -> サーボの目標角と車輪の目標速度。prev は前回の目標 (なめらかにつなぐため)。"""
+    a = action.clamp(-4, 4) * ACT_SCALE.to(action.device) + STANCE.to(action.device)
+    return torch.cat([SMOOTH * prev[:, :12] + (1 - SMOOTH) * a[:, :12], a[:, 12:]], 1)
+
+
+def lift_height(cmd):
+    """前脚上げの指令 0→1 の前半は重心を移すだけ、後半で脚を上げる。"""
+    x = ((cmd - .4) / .6).clamp(0, 1)
+    return LIFT_H * x * x * (3 - 2 * x)
 
 
 def rotate_inv(q, v):
@@ -71,7 +89,7 @@ class TachikomaEnv:
     dt = .02
 
     def __init__(self, n=1024, backend="auto", seed=0, dr=1.0, params=None, train=True, robot_dir=None):
-        self.p = params or M.Params()
+        self.p = params or M.Params(ridges=True)
         self.sim = make_sim(self.p, n, round(self.dt / self.p.timestep), backend, seed, dr, robot_dir=robot_dir)
         self.n, self.dr, self.train, self.device = n, dr, train, self.sim.device
         dev, m = self.device, self.sim.m
@@ -83,7 +101,11 @@ class TachikomaEnv:
         self.lo, self.hi = T(m.jnt_range[jid, 0], torch.float), T(m.jnt_range[jid, 1], torch.float)
         self.az = T(M.AZIMUTH, torch.float)
         self.home = T(m.qpos0, torch.float)
-        self.ascale = ACT_SCALE.to(dev)
+        self.stance = STANCE.to(dev)
+        self.rate = torch.tensor(RATE, device=dev)
+        self.target = self.stance.repeat(n, 1)
+        self.wave = torch.zeros(n, 4, device=dev)       # 姿勢の指令を揺らす: 周期, 位相, 種類, 有無
+        self.last_jv = torch.zeros(n, 12, device=dev)
         self.leg_phase = T([0, math.pi, math.pi, 0], torch.float)      # 対角の脚を組にする
         self.t = torch.zeros(n, device=dev, dtype=torch.long)
         self.cmd_t = torch.zeros(n, device=dev, dtype=torch.long)
@@ -94,7 +116,7 @@ class TachikomaEnv:
         self.enc_bias = (self._u(n, 12) * .03 * dr)
         self.reg = 1.                   # 動きの粗さへの罰の強さ。学習の初めは弱くする (train.py)
         self.reset(torch.arange(n, device=dev))
-        self.sim.step(torch.zeros(n, NA, device=dev))
+        self.sim.step(self.target)
         self._read(self.sim.read())
 
     def _u(self, *s):
@@ -126,7 +148,13 @@ class TachikomaEnv:
         c[:, 6] = walk.float()
         lift, right = pick(.80, .96), u(k) > 0
         c[:, 7], c[:, 8] = (lift & right).float(), (lift & ~right).float()
+        # 走りながらでも体を傾け、上下できるように
+        mix = (fwd | side | spin | arc) & (u(k) > 0)
+        c[mix, 3] = (u(k) * .02)[mix]
+        c[mix, 4], c[mix, 5] = (u(k) * .1)[mix], (u(k) * .1)[mix]
         self.goal[ids] = c                                      # 残り 4% は静止
+        w = torch.stack([.4 + .8 * u(k).abs(), u(k) * math.pi, u(k), ((pose | mix) & (u(k) > 0)).float()], 1)
+        self.wave[ids] = w
         self.cmd_t[ids] = torch.randint(100, 300, (k,), device=self.device, generator=self.g)
 
     def reset(self, ids):
@@ -134,15 +162,19 @@ class TachikomaEnv:
         if k == 0:
             return
         q, v = self.home.repeat(k, 1), torch.zeros(k, self.sim.m.nv, device=self.device)
+        q[:, self.qi] = self.stance[:12]
         if self.train:
             q[:, self.qi] += self._u(k, 12) * torch.tensor([.75, .12, .12] * 4, device=self.device)
             yaw = self._u(k) * math.pi
             q[:, 3], q[:, 6] = (yaw / 2).cos(), (yaw / 2).sin()
             q[:, 2] += .012
+            q[:, 0], q[:, 1] = 3. * self._u(k), 1.5 * self._u(k)
+            q[:, 0] += 1.
             v[:, :6] = self._u(k, 6) * .15
         self.sim.write(ids, q, v)
-        for a in (self.last, self.last2, self.sent, self.cmd):
+        for a in (self.last, self.last2, self.sent, self.cmd, self.last_jv):
             a[ids] = 0
+        self.target[ids] = self.stance
         self.t[ids] = 0
         self.phase[ids] = (self._u(k) + 1) * math.pi
         if self.train:
@@ -159,6 +191,7 @@ class TachikomaEnv:
         self.gyro, self.linvel = s[:, 0:3], s[:, 3:6]
         self.wpos, self.wvel = s[:, 6:18].view(-1, 4, 3), s[:, 18:30].view(-1, 4, 3)
         self.touch, self.base_touch, self.leg_touch = s[:, 30:34], s[:, 34], s[:, 35:47]
+        self.com, self.comvel = s[:, 47:50], s[:, 50:53]
         self.height = q[:, 2] - .1377 * (1 + self.grav[:, 2])   # 胴体中心の高さ (立位 = 0)
         self.jq, self.jv, self.wv = q[:, self.qi], v[:, self.vi], v[:, self.wvi]
         self.yaw = torch.atan2(2 * (quat[:, 0] * quat[:, 3] + quat[:, 1] * quat[:, 2]),
@@ -170,24 +203,31 @@ class TachikomaEnv:
         a = build_obs(r(self.gyro, .15), r(self.grav, .04), self.cmd, self.phase,
                       r(self.jq + self.enc_bias, .01), r(self.jv, .4), r(self.wv, 1.), self.last)
         clean = build_obs(self.gyro, self.grav, self.cmd, self.phase, self.jq, self.jv, self.wv, self.last)
+        off = self.com[:, :2] - self.qpos[:, :2]
+        cy, sy = self.yaw.cos(), self.yaw.sin()
+        com = torch.stack([cy * off[:, 0] + sy * off[:, 1], cy * off[:, 1] - sy * off[:, 0]], 1)
         priv = torch.cat([clean, self.linvel * 2, self.height[:, None] * 25,
-                          (self.touch > .3).float(), (self.wpos[:, :, 2] - M.WHEEL_R) * 20], 1)
+                          (self.touch > .3).float(), (self.wpos[:, :, 2] - M.WHEEL_R) * 20, com * 20], 1)
         return a, priv
 
     def step(self, action):
         a = action.clamp(-4, 4)
         use = torch.where(self.delay, self.sent, a)             # 半分の環境は通信遅れ 20 ms
         self.sent = a
-        ctrl = use * self.ascale
+        self.target = servo_target(use, self.target)
+        ctrl = self.target.clone()
         ctrl[:, :12] = torch.max(torch.min(ctrl[:, :12], self.hi), self.lo)
         ctrl[:, 12:] = ctrl[:, 12:].clamp(-33, 33)
-        # 指令は急に変えず、速度と姿勢だけなめらかに追わせる
-        rate = torch.tensor([.02, .02, .12, .002, .015, .015, 9, 9, 9], device=self.device)
-        self.cmd += (self.goal - self.cmd).clamp(-rate, rate)
+        # 指令は急に変えず、なめらかに追わせる
+        goal = self.goal.clone()
+        s = 1 - self.wave[:, 3] + self.wave[:, 3] * torch.sin(
+            2 * math.pi * self.wave[:, 0] * self.t * self.dt + self.wave[:, 1])
+        goal[:, 3:6] *= s[:, None]
+        self.cmd += (goal - self.cmd).clamp(-self.rate, self.rate)
         self.phase = (self.phase + 2 * math.pi * GAIT_HZ * self.dt) % (2 * math.pi)
         self._read(self.sim.step(ctrl))
         rew, parts = self._reward(a, ctrl)
-        self.last2, self.last = self.last, a
+        self.last2, self.last, self.last_jv = self.last, a, self.jv.clone()
         self.t += 1
         self.cmd_t -= 1
         bad = ~torch.isfinite(self.qpos).all(1) | ~torch.isfinite(self.qvel).all(1)
@@ -215,11 +255,23 @@ class TachikomaEnv:
                 self.sim.write(ids, self.qpos[ids], v)
         return rew, done, info
 
+    def _margin(self, lift):
+        """重心 (速度の分だけ先を見た位置) が、上げる脚以外の 3 輪の三角形の内側に何 m 入っているか。"""
+        h = self.com[:, 2:3].clamp(min=.05)
+        x = self.com[:, :2] + self.comvel[:, :2] * (h / 9.81).sqrt()
+        w = self.wpos[:, :, :2]
+        right = lift[:, 0] >= lift[:, 1]
+        # 上から見て反時計回りの 3 点
+        tri = torch.where(right[:, None, None], w[:, [1, 3, 2]], w[:, [0, 3, 2]])
+        nxt = tri[:, [1, 2, 0]]
+        e, r = nxt - tri, x[:, None] - tri
+        return ((e[:, :, 0] * r[:, :, 1] - e[:, :, 1] * r[:, :, 0]) / (e.norm(dim=2) + 1e-6)).min(1).values
+
     def _reward(self, a, ctrl):
         c, ex = self.cmd, torch.exp
         walk, lift = c[:, 6], c[:, 7:9]
         lifting = lift.sum(1)
-        wheels = (1 - walk) * (1 - lifting)
+        wheels = (1 - walk) * (lifting == 0)
         # 胴体の傾きに左右されないよう、水平面での速度で比べる
         cy, sy = self.yaw.cos(), self.yaw.sin()
         vx = cy * self.qvel[:, 0] + sy * self.qvel[:, 1]
@@ -242,22 +294,26 @@ class TachikomaEnv:
         gy = (sy * c[:, 0] + cy * c[:, 1])[:, None] + c[:, 2:3] * rx
         align = (gx * head.cos() + gy * head.sin()).abs().sum(1) * (1 - walk)
         eh = self.height - c[:, 3]
-        soft = 1 - .7 * lifting                                 # 脚を上げる間は体の傾きを許す
+        soft = 1 - .7 * (lifting > 0).float()                                 # 脚を上げる間は体の傾きを許す
         # 歩行の足並み
         s = torch.sin(self.phase[:, None] + self.leg_phase)
         swing = (s > 0).float()
         match = (on == 1 - swing).float().mean(1)
         clear = (swing * (wz - SWING_H * s).abs()).sum(1) / SWING_H / 2
-        up = torch.cat([lift, torch.zeros_like(lift)], 1)
-        lift_err = (up * (wz - LIFT_H).abs()).sum(1)
+        want = torch.cat([lift_height(lift), torch.zeros_like(lift)], 1)    # 脚ごとの目標の高さ
+        up = (want > .002).float()
+        lift_err = ((torch.cat([lift, torch.zeros_like(lift)], 1) > 0) * (wz - want).abs()).sum(1)
+        margin = self._margin(lift)
         servo = self.jq
         near = ((servo - (self.hi - .04)).clamp(min=0) + ((self.lo + .04) - servo).clamp(min=0))
         near = near.view(-1, 4, 3)[:, :, 1:].sum((1, 2))         # 旋回は端まで使ってよい
         # 同じ側の前後の足先は、爪 (左右 30 mm ずつ) が当たらない距離を保つ
         gap = (self.wpos[:, [0, 1], :2] - self.wpos[:, [2, 3], :2]).norm(dim=2)
         dev = servo.view(-1, 4, 3)
+        still_z = 1 - self.wave[:, 3]                           # 弾む指令の間は上下動を罰しない
         still = (c[:, :3].abs().sum(1) < .02).float() * (1 - walk)
-        tq = (17.8 * (ctrl[:, :12] - servo)).clamp(-1.91, 1.91)
+        tq = (self.p.servo_kp * (ctrl[:, :12] - servo)).clamp(-1.91, 1.91)
+        pose_dev = (dev - self.stance[:12].view(4, 3))
         p = dict(
             alive=torch.full_like(ev, .3),
             lin=1.2 * ex(-ev / .01) + 1. * ex(-ev / .08) - .8 * (ev + 1e-6).sqrt(),
@@ -268,19 +324,21 @@ class TachikomaEnv:
             slip=-1.2 * slip,
             grip=-.25 * (1 - walk) * ((1 - on) * (1 - up)).sum(1),
             gait=walk * (1.2 * match - .9 * clear),
-            lift=lifting * (1.5 * (1 - lift_err / LIFT_H).clamp(0, 1) + .8 * ex(-(lift_err / .02) ** 2)
-                            - .5 * (up * (self.touch / 4.5).clamp(max=1.5)).sum(1)),
+            lift=(lifting > 0) * (1.2 * (1 - lift_err / LIFT_H).clamp(0, 1) + .8 * ex(-(lift_err / .02) ** 2)
+                                  - .5 * (up * (self.touch / 4.5).clamp(max=1.5)).sum(1)),
+            # 上げる脚を除いた 3 点の内側へ、動いている分も見込んだ重心を入れる
+            shift=(lifting > 0) * 1.0 * (margin / .02).clamp(-2, 1),
             wheel=-.0012 * ((1 - wheels)[:, None] * self.wv.abs()).sum(1),
             scrape=-.3 * (self.leg_touch > .3).float().sum(1),
             limit=-2. * near,
             apart=-20. * (.08 - gap).clamp(min=0).sum(1),
-            posture=-.12 * (dev[:, :, 1:] ** 2 * (1 - up)[:, :, None]).sum((1, 2))
+            posture=-.05 * (pose_dev[:, :, 1:] ** 2 * (1 - up)[:, :, None]).sum((1, 2))
                     - .08 * still * (dev[:, :, 0] ** 2).sum(1),
             torque=-.012 * (tq ** 2).sum(1),
-            jvel=-.0025 * (self.jv ** 2).sum(1),
-            bounce=-.6 * self.qvel[:, 2] ** 2 - .02 * (self.gyro[:, :2] ** 2).sum(1),
-            smooth=-.012 * ((a - self.last) ** 2).sum(1)
-                   - .006 * ((a - 2 * self.last + self.last2) ** 2).sum(1),
+            jvel=-.0025 * (self.jv ** 2).sum(1) - .006 * ((self.jv - self.last_jv) ** 2).sum(1),
+            bounce=-2. * self.qvel[:, 2] ** 2 * still_z - .05 * (self.gyro[:, :2] ** 2).sum(1),
+            smooth=-.02 * ((a - self.last) ** 2).sum(1)
+                   - .012 * ((a - 2 * self.last + self.last2) ** 2).sum(1),
         )
         for k in ("slip", "torque", "jvel", "smooth", "bounce", "posture"):
             p[k] = p[k] * self.reg

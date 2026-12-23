@@ -5,6 +5,9 @@ import torch.nn as nn
 from env import ACT_PERM, ACT_SIGN, N_OBS, N_PRIV, NA, OBS_PERM, OBS_SIGN
 
 
+VSCALE = 10.         # 価値の網の出力を 1 前後に保つ
+
+
 def mlp(i, h, o):
     layers = []
     for w in h:
@@ -33,7 +36,7 @@ class ActorCritic(nn.Module):
     def value(self, o):
         m = o[:, self.op] * self.os
         a, b = self.vf(torch.cat([o, m])).chunk(2)
-        return .5 * (a + b)[:, 0]
+        return VSCALE * .5 * (a + b)[:, 0]
 
     def std(self):
         return self.logstd.clamp(-2.5, .3).exp()[self.si]
@@ -78,11 +81,12 @@ class PPO:
                 r = (logp - b["logp"][i]).exp()
                 pl = -torch.min(r * adv[i], r.clamp(1 - self.clip, 1 + self.clip) * adv[i]).mean()
                 v = self.net.value(b["priv"][i])
-                vc = b["val"][i] + (v - b["val"][i]).clamp(-self.clip, self.clip)
-                vl = torch.max((v - b["ret"][i]) ** 2, (vc - b["ret"][i]) ** 2).mean()
+                vl = (((v - b["ret"][i]) / VSCALE) ** 2).mean()
                 loss = pl + vl - self.ent * d.entropy().sum(1).mean()
                 self.opt.zero_grad()
                 loss.backward()
-                nn.utils.clip_grad_norm_(self.net.parameters(), 1.)
+                # 価値の大きな勾配で方策の学習が弱まらないよう、別々に抑える
+                nn.utils.clip_grad_norm_([*self.net.pi.parameters(), self.net.logstd], 1.)
+                nn.utils.clip_grad_norm_(self.net.vf.parameters(), 1.)
                 self.opt.step()
         return sum(kls) / len(kls)
