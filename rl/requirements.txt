@@ -1,0 +1,6 @@
+mujoco>=4.2
+mujoco-warp>=4.2
+numpy
+torch
+imageio
+imageio-ffmpeg

@@ -1,0 +1,272 @@
+"""タチコマの多動作環境。1 つの方策が「指令」だけで動作を切り替える。
+
+指令 (9 次元): vx, vy [m/s], wz [rad/s], dz [m], pitch, roll [rad], walk, lift_R, lift_L (0/1)
+  walk=0 は車輪走行、walk=1 は足踏み歩行、lift_* は前脚を上げる (手を振る動きの元)。
+行動 (16 次元): サーボ 12 個の目標角 + 車輪 4 個の目標速度。50 Hz。
+"""
+import math
+
+import torch
+
+import model as M
+from sim import make_sim
+
+CMD = ["vx", "vy", "wz", "dz", "pitch", "roll", "walk", "lift_R", "lift_L"]
+NC, NA = len(CMD), 16
+N_OBS = 3 + 3 + NC + 2 + 12 + 12 + 4 + NA
+N_PRIV = N_OBS + 3 + 1 + 4 + 4
+LIMIT = dict(vx=.4, vy=.4, wz=2.0, dz=(-.035, .025), pitch=.2, roll=.2,
+             walk_v=.12, walk_wz=.6)
+CMD_SCALE = torch.tensor([2.5, 2.5, .6, 25., 4., 4., 1., 1., 1.])
+ACT_SCALE = torch.tensor([.4, .35, .4] * 4 + [12.] * 4)
+GAIT_HZ = 1.6
+SWING_H = .03
+LIFT_H = .075
+
+# 左右の鏡映。脚は RF<->LF, RB<->LB、旋回と車輪は符号も反転する
+_leg = [1, 0, 3, 2]
+ACT_PERM = [l * 3 + k for l in _leg for k in range(3)] + [12 + l for l in _leg]
+ACT_SIGN = [-1., 1., 1.] * 4 + [-1.] * 4
+
+
+def _obs_mirror():
+    perm, sign = [], []
+    def add(p, s):
+        o = len(perm)
+        perm.extend(o + i for i in p)
+        sign.extend(s)
+    add(range(3), [-1, 1, -1])
+    add(range(3), [1, -1, 1])
+    add([0, 1, 2, 3, 4, 5, 6, 8, 7], [1, -1, -1, 1, 1, -1, 1, 1, 1])
+    add(range(2), [-1, -1])
+    for _ in range(2):
+        add(ACT_PERM[:12], ACT_SIGN[:12])
+    add(_leg, [-1] * 4)
+    add(ACT_PERM, ACT_SIGN)
+    add(range(3), [1, -1, 1])
+    add([0], [1])
+    add(_leg, [1] * 4)
+    add(_leg, [1] * 4)
+    return perm, sign
+
+
+OBS_PERM, OBS_SIGN = _obs_mirror()
+
+
+def rotate_inv(q, v):
+    w, u = q[:, :1], q[:, 1:]
+    t = 2 * torch.linalg.cross(u, v)
+    return v - w * t + torch.linalg.cross(u, t)
+
+
+def build_obs(gyro, grav, cmd, phase, q, qd, wheel, last_action):
+    """実機でも同じ並びで作れる観測。使うのは IMU、サーボと車輪のエンコーダー、指令だけ。"""
+    walk = cmd[:, 6:7]
+    clock = torch.stack([phase.sin(), phase.cos()], 1) * walk
+    return torch.cat([gyro * .3, grav, cmd * CMD_SCALE.to(cmd.device), clock,
+                      q, qd * .15, wheel * .04, last_action * .5], 1)
+
+
+class TachikomaEnv:
+    dt = .02
+
+    def __init__(self, n=1024, backend="auto", seed=0, dr=1.0, params=None, train=True, robot_dir=None):
+        self.p = params or M.Params()
+        self.sim = make_sim(self.p, n, round(self.dt / self.p.timestep), backend, seed, dr, robot_dir=robot_dir)
+        self.n, self.dr, self.train, self.device = n, dr, train, self.sim.device
+        dev, m = self.device, self.sim.m
+        self.g = torch.Generator(dev).manual_seed(seed)
+        jid = [m.joint(f"{l}_{j}").id for l in M.LEGS for j in M.JOINTS]
+        wid = [m.joint(f"{l}_wheel").id for l in M.LEGS]
+        T = lambda a, t=torch.long: torch.as_tensor(a, dtype=t, device=dev)
+        self.qi, self.vi, self.wvi = T(m.jnt_qposadr[jid]), T(m.jnt_dofadr[jid]), T(m.jnt_dofadr[wid])
+        self.lo, self.hi = T(m.jnt_range[jid, 0], torch.float), T(m.jnt_range[jid, 1], torch.float)
+        self.az = T(M.AZIMUTH, torch.float)
+        self.home = T(m.qpos0, torch.float)
+        self.ascale = ACT_SCALE.to(dev)
+        self.leg_phase = T([0, math.pi, math.pi, 0], torch.float)      # 対角の脚を組にする
+        self.t = torch.zeros(n, device=dev, dtype=torch.long)
+        self.cmd_t = torch.zeros(n, device=dev, dtype=torch.long)
+        self.cmd, self.goal = torch.zeros(n, NC, device=dev), torch.zeros(n, NC, device=dev)
+        self.phase = torch.zeros(n, device=dev)
+        self.last, self.last2, self.sent = (torch.zeros(n, NA, device=dev) for _ in range(3))
+        self.delay = torch.rand(n, 1, device=dev, generator=self.g) < (.5 * dr)
+        self.enc_bias = (self._u(n, 12) * .03 * dr)
+        self.sums = {}
+        self.reset(torch.arange(n, device=dev))
+        self.sim.step(torch.zeros(n, NA, device=dev))
+        self._read(self.sim.read())
+
+    def _u(self, *s):
+        return torch.rand(*s, device=self.device, generator=self.g) * 2 - 1
+
+    # ---- 指令の出し方 ----
+    def sample_cmd(self, ids):
+        k, u = len(ids), self._u
+        c = torch.zeros(k, NC, device=self.device)
+        kind = torch.rand(k, device=self.device, generator=self.g)
+        def pick(a, b):
+            return (kind >= a) & (kind < b)
+        speed = lambda: (.25 + .75 * u(k).abs()) * u(k).sign()
+        pose = pick(0, .14)                                     # その場で体を動かす
+        c[pose, 3] = (self._u(k) * .03 - .005)[pose]
+        c[pose, 4], c[pose, 5] = (u(k) * LIMIT["pitch"])[pose], (u(k) * LIMIT["roll"])[pose]
+        fwd, side, spin, arc = pick(.14, .30), pick(.30, .42), pick(.42, .54), pick(.54, .64)
+        c[:, 0] += speed() * LIMIT["vx"] * fwd
+        c[:, 1] += speed() * LIMIT["vy"] * side
+        c[:, 2] += speed() * LIMIT["wz"] * spin
+        v = speed() * LIMIT["vx"]
+        c[:, 0] += v * arc
+        c[:, 2] += v.abs() * u(k) / .35 * arc                   # 旋回半径 0.35 m 以上
+        walk = pick(.64, .84)
+        ang, r = u(k) * math.pi, (.3 + .7 * u(k).abs()) * LIMIT["walk_v"] * (u(k) > -.7)
+        c[:, 0] += r * ang.cos() * walk
+        c[:, 1] += r * ang.sin() * walk
+        c[:, 2] += u(k) * LIMIT["walk_wz"] * (u(k) > 0) * walk
+        c[:, 6] = walk.float()
+        lift, right = pick(.84, .96), u(k) > 0
+        c[:, 7], c[:, 8] = (lift & right).float(), (lift & ~right).float()
+        self.goal[ids] = c                                      # 残り 4% は静止
+        self.cmd_t[ids] = torch.randint(100, 300, (k,), device=self.device, generator=self.g)
+
+    def reset(self, ids):
+        k = len(ids)
+        if k == 0:
+            return
+        q, v = self.home.repeat(k, 1), torch.zeros(k, self.sim.m.nv, device=self.device)
+        if self.train:
+            q[:, self.qi] += self._u(k, 12) * torch.tensor([.75, .12, .12] * 4, device=self.device)
+            yaw = self._u(k) * math.pi
+            q[:, 3], q[:, 6] = (yaw / 2).cos(), (yaw / 2).sin()
+            q[:, 2] += .012
+            v[:, :6] = self._u(k, 6) * .15
+        self.sim.write(ids, q, v)
+        for a in (self.last, self.last2, self.sent, self.cmd):
+            a[ids] = 0
+        self.t[ids] = 0
+        self.phase[ids] = (self._u(k) + 1) * math.pi
+        if self.train:
+            self.sample_cmd(ids)
+
+    def _read(self, out):
+        q, v, s = out
+        self.qpos, self.qvel = q, v
+        quat = q[:, 3:7]
+        self.quat = quat
+        down = torch.zeros(self.n, 3, device=self.device)
+        down[:, 2] = -1
+        self.grav = rotate_inv(quat, down)
+        self.gyro, self.linvel = s[:, 0:3], s[:, 3:6]
+        self.wpos, self.wvel = s[:, 6:18].view(-1, 4, 3), s[:, 18:30].view(-1, 4, 3)
+        self.touch, self.base_touch, self.leg_touch = s[:, 30:34], s[:, 34], s[:, 35:47]
+        self.height = q[:, 2] - .1377 * (1 + self.grav[:, 2])   # 胴体中心の高さ (立位 = 0)
+        self.jq, self.jv, self.wv = q[:, self.qi], v[:, self.vi], v[:, self.wvi]
+        self.yaw = torch.atan2(2 * (quat[:, 0] * quat[:, 3] + quat[:, 1] * quat[:, 2]),
+                               1 - 2 * (quat[:, 2] ** 2 + quat[:, 3] ** 2))
+
+    def obs(self):
+        nz = self.dr if self.train else 0.
+        r = lambda x, s: x + self._u(*x.shape) * s * nz
+        a = build_obs(r(self.gyro, .15), r(self.grav, .04), self.cmd, self.phase,
+                      r(self.jq + self.enc_bias, .01), r(self.jv, .4), r(self.wv, 1.), self.last)
+        clean = build_obs(self.gyro, self.grav, self.cmd, self.phase, self.jq, self.jv, self.wv, self.last)
+        priv = torch.cat([clean, self.linvel * 2, self.height[:, None] * 25,
+                          (self.touch > .3).float(), (self.wpos[:, :, 2] - M.WHEEL_R) * 20], 1)
+        return a, priv
+
+    def step(self, action):
+        a = action.clamp(-4, 4)
+        use = torch.where(self.delay, self.sent, a)             # 半分の環境は通信遅れ 20 ms
+        self.sent = a
+        ctrl = use * self.ascale
+        ctrl[:, :12] = torch.max(torch.min(ctrl[:, :12], self.hi), self.lo)
+        ctrl[:, 12:] = ctrl[:, 12:].clamp(-33, 33)
+        # 指令は急に変えず、速度と姿勢だけなめらかに追わせる
+        rate = torch.tensor([.02, .02, .12, .002, .015, .015, 9, 9, 9], device=self.device)
+        self.cmd += (self.goal - self.cmd).clamp(-rate, rate)
+        self.phase = (self.phase + 2 * math.pi * GAIT_HZ * self.dt) % (2 * math.pi)
+        self._read(self.sim.step(ctrl))
+        rew, parts = self._reward(a, ctrl)
+        self.last2, self.last = self.last, a
+        self.t += 1
+        self.cmd_t -= 1
+        bad = ~torch.isfinite(self.qpos).all(1) | ~torch.isfinite(self.qvel).all(1)
+        fall = (self.base_touch > .5) | (self.grav[:, 2] > -.7) | bad
+        timeout = self.t >= 1000
+        rew = torch.where(fall, torch.full_like(rew, -2.), rew)
+        info = dict(parts=parts, fall=fall, timeout=timeout & ~fall)
+        done = fall | timeout
+        if self.train:
+            info["final"] = self.obs()[1]
+            ids = done.nonzero().flatten()
+            if len(ids):
+                self.reset(ids)
+                out = self.sim.read()
+                self._read((out[0], out[1], torch.where(done[:, None], torch.zeros_like(out[2]), out[2])))
+            new = (self.cmd_t <= 0).nonzero().flatten()
+            if len(new):
+                self.sample_cmd(new)
+            push = torch.rand(self.n, device=self.device, generator=self.g) < .003 * self.dr
+            ids = push.nonzero().flatten()
+            if len(ids):
+                v = self.qvel[ids].clone()
+                v[:, :2] += self._u(len(ids), 2) * .2
+                v[:, 3:6] += self._u(len(ids), 3) * .5
+                self.sim.write(ids, self.qpos[ids], v)
+        return rew, done, info
+
+    def _reward(self, a, ctrl):
+        c, ex = self.cmd, torch.exp
+        walk, lift = c[:, 6], c[:, 7:9]
+        lifting = lift.sum(1)
+        wheels = (1 - walk) * (1 - lifting)
+        # 胴体の傾きに左右されないよう、水平面での速度で比べる
+        cy, sy = self.yaw.cos(), self.yaw.sin()
+        vx = cy * self.qvel[:, 0] + sy * self.qvel[:, 1]
+        vy = -sy * self.qvel[:, 0] + cy * self.qvel[:, 1]
+        ev = (vx - c[:, 0]) ** 2 + (vy - c[:, 1]) ** 2
+        ew = (self.gyro[:, 2] - c[:, 2]) ** 2
+        # pitch の + は前のめり、roll の + は右へ傾く
+        eg = (self.grav[:, 0] - c[:, 4].sin()) ** 2 + (self.grav[:, 1] + c[:, 5].sin()) ** 2
+        on = (self.touch > .3).float()
+        wz = self.wpos[:, :, 2] - M.WHEEL_R
+        # 車輪の軸方向 (= 脚の向き) への横滑り
+        head = self.yaw[:, None] + self.az + self.jq[:, 0::3]
+        lat = self.wvel[:, :, 0] * head.cos() + self.wvel[:, :, 1] * head.sin()
+        speed = self.wvel[:, :, :2].norm(dim=2)
+        slip = (on * torch.where(walk[:, None] > 0, speed, lat.abs())).sum(1)
+        # 歩行の足並み
+        s = torch.sin(self.phase[:, None] + self.leg_phase)
+        swing = (s > 0).float()
+        match = (on == 1 - swing).float().mean(1)
+        clear = (swing * (wz - SWING_H * s).abs()).sum(1) / SWING_H / 2
+        up = torch.cat([lift, torch.zeros_like(lift)], 1)
+        lift_err = (up * (wz - LIFT_H).abs()).sum(1)
+        servo = self.jq
+        near = ((servo - (self.hi - .04)).clamp(min=0) + ((self.lo + .04) - servo).clamp(min=0))
+        near = near.view(-1, 4, 3)[:, :, 1:].sum((1, 2))         # 旋回は端まで使ってよい
+        dev = servo.view(-1, 4, 3)
+        still = (c[:, :3].abs().sum(1) < .02).float() * (1 - walk)
+        tq = (17.8 * (ctrl[:, :12] - servo)).clamp(-1.91, 1.91)
+        p = dict(
+            alive=torch.full_like(ev, .3),
+            lin=1.4 * ex(-ev / .01) + .6 * ex(-ev / .1),
+            yaw=.8 * ex(-ew / .1) + .3 * ex(-ew / 1.5),
+            height=.4 * ex(-((self.height - c[:, 3]) / .012) ** 2),
+            tilt=.7 * ex(-eg / .006),
+            slip=-1.2 * slip,
+            grip=-.25 * (1 - walk) * ((1 - on) * (1 - up)).sum(1),
+            gait=walk * (1.0 * match - .5 * clear),
+            lift=lifting * (1.2 * ex(-(lift_err / .03) ** 2) - .3 * (up * on).sum(1)),
+            wheel=-.0012 * ((1 - wheels)[:, None] * self.wv.abs()).sum(1),
+            scrape=-.3 * (self.leg_touch > .3).float().sum(1),
+            limit=-2. * near,
+            posture=-.12 * (dev[:, :, 1:] ** 2 * (1 - up)[:, :, None]).sum((1, 2))
+                    - .08 * still * (dev[:, :, 0] ** 2).sum(1),
+            torque=-.012 * (tq ** 2).sum(1),
+            jvel=-.0025 * (self.jv ** 2).sum(1),
+            bounce=-.6 * self.qvel[:, 2] ** 2 - .02 * (self.gyro[:, :2] ** 2).sum(1),
+            smooth=-.012 * ((a - self.last) ** 2).sum(1)
+                   - .006 * ((a - 2 * self.last + self.last2) ** 2).sum(1),
+        )
+        return sum(p.values()), p
