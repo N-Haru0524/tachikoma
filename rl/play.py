@@ -62,7 +62,7 @@ class SimRobot:
         with torch.no_grad():
             a = self.net.mean(o)[0].clamp(-4, 4).numpy()
         self.last = a
-        self.target = servo_target(torch.tensor(a)[None], self.target)
+        self.target = servo_target(torch.tensor(a)[None], self.target, T(d.qpos[self.qi]), T(d.qvel[self.vi]))
         c = self.target[0].numpy()
         self.target[0, :12] = torch.tensor(np.clip(c[:12], self.lo, self.hi), dtype=torch.float)
         d.ctrl[:12], d.ctrl[12:] = self.target[0, :12].numpy(), np.clip(c[12:], -33, 33)

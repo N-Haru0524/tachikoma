@@ -59,10 +59,18 @@ def _obs_mirror():
 OBS_PERM, OBS_SIGN = _obs_mirror()
 
 
-def servo_target(action, prev):
-    """方策の出力 -> サーボの目標角と車輪の目標速度。prev は前回の目標 (なめらかにつなぐため)。"""
+def servo_target(action, prev, jq, jv):
+    """方策の出力 -> サーボの目標角と車輪の目標速度。
+
+    prev は前回の目標 (なめらかにつなぐため)、jq と jv はサーボの今の角度と角速度。
+    脚を旋回させると車輪は地面の上を円弧に動くので、その分の回転を車輪に足しておく。
+    これがないと、車輪が踏ん張ったまま脚を振ることになり、胴体が押されて動いてしまう。
+    """
     a = action.clamp(-4, 4) * ACT_SCALE.to(action.device) + STANCE.to(action.device)
-    return torch.cat([SMOOTH * prev[:, :12] + (1 - SMOOTH) * a[:, :12], a[:, 12:]], 1)
+    q, v = jq.view(-1, 4, 3), jv.view(-1, 4, 3)
+    reach = .034 + .068 * torch.cos(math.radians(25) - q[:, :, 1]) + .112 * torch.sin(math.radians(8) - q[:, :, 1] - q[:, :, 2])
+    wheel = a[:, 12:] - reach / M.WHEEL_R * v[:, :, 0]
+    return torch.cat([SMOOTH * prev[:, :12] + (1 - SMOOTH) * a[:, :12], wheel], 1)
 
 
 def lift_height(cmd):
@@ -155,7 +163,7 @@ class TachikomaEnv:
         self.goal[ids] = c                                      # 残り 4% は静止
         w = torch.stack([.4 + .8 * u(k).abs(), u(k) * math.pi, u(k), ((pose | mix) & (u(k) > 0)).float()], 1)
         self.wave[ids] = w
-        self.cmd_t[ids] = torch.randint(100, 300, (k,), device=self.device, generator=self.g)
+        self.cmd_t[ids] = torch.randint(150, 450, (k,), device=self.device, generator=self.g)
 
     def reset(self, ids):
         k = len(ids)
@@ -214,7 +222,7 @@ class TachikomaEnv:
         a = action.clamp(-4, 4)
         use = torch.where(self.delay, self.sent, a)             # 半分の環境は通信遅れ 20 ms
         self.sent = a
-        self.target = servo_target(use, self.target)
+        self.target = servo_target(use, self.target, self.jq, self.jv)
         # 可動域の外を狙った目標は、その場で端に戻す (外に溜めると戻りが遅れる)
         self.over = ((self.target[:, :12] - self.hi).clamp(min=0) + (self.lo - self.target[:, :12]).clamp(min=0)).sum(1)
         self.target[:, :12] = torch.max(torch.min(self.target[:, :12], self.hi), self.lo)
