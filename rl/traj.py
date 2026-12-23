@@ -78,7 +78,7 @@ def load(path):
     return np.cumsum(d, axis=0) * UNIT
 
 
-def render(path, out, notes=None, size=(960, 540), fps=25):
+def render(path, out, notes=None, size=(960, 540), fps=25, only=None, title=None):
     import imageio.v2 as imageio
     import mujoco
     from PIL import Image, ImageDraw, ImageFont
@@ -110,8 +110,13 @@ def render(path, out, notes=None, size=(960, 540), fps=25):
     w = imageio.get_writer(out, fps=fps, codec="libx264", pixelformat="yuv420p", quality=5, macro_block_size=4,
                            output_params=["-movflags", "+faststart"])
     look = np.array([*X[0, :2], .1])
+    shown = -1
     for t, r in zip(T, X):
         k = min(int(np.searchsorted(ends, t, "right")), len(TOUR) - 1)
+        if k != shown:                  # 動作ごとに、始めの向きを基準に同じ角度から写す
+            shown, cam.azimuth = k, 140 + np.degrees(r[3])
+        if only and TOUR[k][0] not in only:
+            continue
         d.qpos[:3] = r[:3]
         y, p, ro = r[3:6] / 2
         cy, sy, cp, sp, cr, sr = np.cos(y), np.sin(y), np.cos(p), np.sin(p), np.cos(ro), np.sin(ro)
@@ -127,6 +132,8 @@ def render(path, out, notes=None, size=(960, 540), fps=25):
         note = (notes or {}).get(TOUR[k][0], "")
         dr = ImageDraw.Draw(im)
         dr.text((24, 18), TOUR[k][0], fill=(20, 30, 50), font=font)
+        if title:
+            dr.text((size[0] - 24 - dr.textlength(title, font=font), 18), title, fill=(20, 30, 50), font=font)
         if note:
             dr.text((24, 58), note, fill=(170, 40, 30) if "ない" in note or "小さ" in note else (25, 105, 60), font=font)
         w.append_data(np.asarray(im))
@@ -137,5 +144,7 @@ if __name__ == "__main__":
     if sys.argv[1] == "export":
         export(*sys.argv[2:4])
     else:
-        notes = dict(a.split("=", 1) for a in sys.argv[4:])
-        render(sys.argv[2], sys.argv[3], notes)
+        # 追加の引数: 字幕は「動作名=注記」、絞り込みは only=動作名,動作名、右上の題は title=文字
+        opt = dict(a.split("=", 1) for a in sys.argv[4:])
+        only, title = opt.pop("only", None), opt.pop("title", None)
+        render(sys.argv[2], sys.argv[3], opt, only=only and only.split(","), title=title)
